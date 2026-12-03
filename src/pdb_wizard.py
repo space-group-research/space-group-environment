@@ -76,6 +76,7 @@ import os
 from typing import Callable, Dict, List, Optional
 import concurrent.futures
 import threading
+import gc
 import shutil
 import tempfile
 import argparse
@@ -20079,6 +20080,12 @@ class GuiTask:
             callback, arg = self._on_error, e  # calls sys.exit() must not end the GUI
         else:
             callback, arg = self._on_done, result
+        # A finished task is kept by whoever started it (MainWindow.load_task). It must not
+        # keep what it produced as well: for a trajectory that is every frame, which would
+        # then outlive its tab.
+        self._future = concurrent.futures.Future()
+        self._future.set_result(None)
+        self.detach()
         try:
             callback(arg)
         except RuntimeError as e:
@@ -21745,6 +21752,24 @@ def save_structure(mol: Molecule, path: str) -> None:
         writer(mol, fh)
 
 
+def _gui_set_loaded_objects_aside() -> None:
+    """Keep Python's garbage collector from re-reading everything that is loaded.
+
+    A trajectory is millions of small objects (250 frames of 12,000 atoms: 3 million).
+    Drawing creates thousands more per picture, so the collector runs constantly, and
+    every so often it does a full pass over all of them: a third of a second during which
+    the window does not respond, about once a second while turning the structure.
+
+    Objects that exist now are moved to the collector's permanent generation, which it
+    does not scan. They are still freed normally when nothing refers to them; only
+    reference cycles among them wait for the next call here (after a load, when a tab is
+    closed), which first puts everything back and collects.
+    """
+    gc.unfreeze()
+    gc.collect()
+    gc.freeze()
+
+
 # ======================================================================
 # 3D view
 # ======================================================================
@@ -23228,6 +23253,7 @@ class MainWindow(_QMainWindow):
             self.docs[0] = GuiDocument()
             self.tab_bar.setTabText(0, "untitled")
             self._show_doc()
+            _gui_set_loaded_objects_aside()
             return
         current = self.doc_index
         if index != current:
@@ -23241,6 +23267,7 @@ class MainWindow(_QMainWindow):
         self.doc_index = target
         if index == current:
             self._restore_doc()
+        _gui_set_loaded_objects_aside()  # and let go of what the closed tab held
 
     # ---- state --------------------------------------------------------------------------
 
@@ -23559,6 +23586,7 @@ class MainWindow(_QMainWindow):
             self._warn(f"No atoms found in {Path(path).name}")
             return False
         self.new_tab(mol, path)
+        _gui_set_loaded_objects_aside()
         n = len(messages)
         note = (f" (deleted {n} overlapping atom{'s' if n != 1 else ''}, closer than "
                 f"{OVERLAP_CUTOFF} Å)" if n else "")
@@ -23580,7 +23608,14 @@ class MainWindow(_QMainWindow):
         progress = [0.0]
 
         def read():
-            frames = read_trajectory(path, lambda f: progress.__setitem__(0, f))
+            # building millions of atoms sets off full collections that find nothing
+            was_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                frames = read_trajectory(path, lambda f: progress.__setitem__(0, f))
+            finally:
+                if was_enabled:
+                    gc.enable()
             if frames:
                 frames[0].detect_bonds()
             return frames
@@ -23602,6 +23637,7 @@ class MainWindow(_QMainWindow):
                 self._show_doc()
             self.tab_bar.setTabText(self.docs.index(d), d.name)
             self.statusBar().showMessage(f"Loaded {len(frames)} frames", 6000)
+            _gui_set_loaded_objects_aside()
             for note in trajectory_caveats(frames):
                 self._warn(note)
 
