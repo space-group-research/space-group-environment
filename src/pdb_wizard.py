@@ -950,15 +950,44 @@ class Molecule:
             if progress_callback is not None:
                 progress_callback(1.0)
         else:
-            for i in range(n):
-                for j in range(i + 1, n):
-                    dist = float(np.linalg.norm(self.atoms[i].x - self.atoms[j].x))
-                    max_bond = (
-                        self.atoms[i].element.covalent_radius
-                        + self.atoms[j].element.covalent_radius
-                    ) * tolerance
-                    if dist < max_bond:
-                        self.bonds.append((i, j))
+            self.bonds = self._detect_bonds_without_cell(tolerance)
+
+    def _detect_bonds_without_cell(self, tolerance: float) -> list:
+        """Bonds of a structure that has no cell: atoms i and j are bonded when they are
+        closer than (covalent radius i + covalent radius j) * tolerance.
+
+        The atoms are sorted into cubes one cut-off wide, so each atom is compared only
+        with those in its own and the 26 surrounding cubes. Comparing every pair, as this
+        used to, takes minutes for 10^4 atoms (a film or a droplet saved as .xyz)."""
+        coords = np.array([a.x for a in self.atoms], dtype=float).reshape(-1, 3)
+        radii = np.array([a.element.covalent_radius for a in self.atoms], dtype=float)
+        usable = np.isfinite(coords).all(axis=1)  # an atom at nan or inf bonds to nothing
+        cutoff = 2.0 * float(radii.max()) * tolerance
+        if not (np.isfinite(cutoff) and cutoff > 0) or not usable.any():
+            return []
+        cubes = np.zeros(coords.shape, dtype=np.int64)
+        cubes[usable] = np.floor((coords[usable] - coords[usable].min(axis=0)) / cutoff)
+        grid: dict = {}
+        keys = [tuple(c) for c in cubes.tolist()]
+        for index in np.flatnonzero(usable).tolist():
+            grid.setdefault(keys[index], []).append(index)
+        around = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+        bonds = []
+        for i in np.flatnonzero(usable).tolist():
+            cx, cy, cz = keys[i]
+            near: list = []
+            for dx, dy, dz in around:
+                found = grid.get((cx + dx, cy + dy, cz + dz))
+                if found:
+                    near.extend(found)
+            others = np.array([j for j in near if j > i], dtype=int)
+            if not len(others):
+                continue
+            delta = coords[others] - coords[i]
+            dist = np.sqrt((delta * delta).sum(axis=1))
+            bonded = others[dist < (radii[i] + radii[others]) * tolerance]
+            bonds.extend((i, j) for j in sorted(bonded.tolist()))
+        return bonds
 
     def _detect_bonds_all_pairs(self, coords, bond_rs, progress_callback=None) -> None:
         """Fallback all-pairs algorithm for small cells where spatial hashing has too few cells."""
@@ -21348,11 +21377,19 @@ def geometry_rows(mol: Optional[Molecule], tab: str, ascending: bool = False) ->
     raise ValueError(f"unknown geometry tab {tab!r}")
 
 
+# Above this many atoms a geometry table takes longer to fill than the structure takes to
+# draw, so it is filled once the structure has stopped changing (stepping through frames).
+GEOMETRY_DEFER_ATOMS = 3000
+GEOMETRY_DEFER_MS = 250
+
+
 class GuiGeometryPanel(_QWidgetT):
     """Bonds, angles, dihedrals, close contacts, molecules, lone atoms and coordinates.
 
     Selecting a row highlights its atoms in the view; editing a Coords cell moves the atom.
-    A table is filled only when its tab is shown.
+    A table is filled only when its tab is shown. For a large structure the fill waits a
+    moment (GEOMETRY_DEFER_MS) so stepping through a trajectory is not held up by it; the
+    table is greyed out until then, because its rows belong to the previous structure.
     """
 
     def __init__(self, on_highlight: Callable[[tuple], None],
@@ -21364,6 +21401,9 @@ class GuiGeometryPanel(_QWidgetT):
         self._ascending: Dict[str, bool] = {}
         self._indices: Dict[str, list] = {}
         self._filling = False
+        self._fill_later = QtCore.QTimer(self)
+        self._fill_later.setSingleShot(True)
+        self._fill_later.timeout.connect(self.refresh_visible)
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.tabs = QtWidgets.QTabWidget()
@@ -21394,7 +21434,16 @@ class GuiGeometryPanel(_QWidgetT):
     def set_molecule(self, mol: Optional[Molecule]) -> None:
         self.mol = mol
         self._stale = set(GEOMETRY_TABS)
+        self._fill_later.stop()
+        if (mol is not None and len(mol.atoms) > GEOMETRY_DEFER_ATOMS and self.isVisible()):
+            self.tables[self.current_tab()].setEnabled(False)
+            self._fill_later.start(GEOMETRY_DEFER_MS)
+            return
         self.refresh_visible()
+
+    def pending(self) -> bool:
+        """True while a large structure's table is waiting to be filled."""
+        return self._fill_later.isActive()
 
     def refresh_visible(self, force: bool = False) -> None:
         name = self.current_tab()
@@ -21405,8 +21454,10 @@ class GuiGeometryPanel(_QWidgetT):
         self.hint.setText("Double-click x, y or z to move an atom" if name == "Coords" else "")
         if not self.isVisible() or (name not in self._stale and not force):
             return
+        self._fill_later.stop()
         headers, rows = geometry_rows(self.mol, name, self._ascending.get(name, False))
         t = self.tables[name]
+        t.setEnabled(True)
         self._filling = True
         t.clear()
         t.setColumnCount(len(headers))
@@ -21640,6 +21691,12 @@ COLOR_MODES = [("element", "Element"), ("charge", "Charge"), ("residue", "Residu
                ("chain", "Chain"), ("index", "Index")]
 BACKGROUNDS = [("theme", "Window theme"), ("dark", "Dark"), ("light", "Light")]
 _DEFAULT_BOND_RADIUS = 0.11
+# While a structure this large is being turned, zoomed, dragged or played, it is drawn in
+# a quicker, slightly coarser way (see StructureView._paint_atoms_moving); the exact
+# picture follows once it has been still for GUI_SETTLE_MS.
+GUI_MOVING_ATOMS = 4000
+GUI_SETTLE_MS = 200
+_FOG_STEPS = 12  # depth shades used while moving
 CONTROLS_HELP = """\
 Mouse (in the 3D view)
   Left drag            rotate
@@ -21706,10 +21763,6 @@ def _mix(a: "QtGui.QColor", b: "QtGui.QColor", t: float) -> "QtGui.QColor":
     return QtGui.QColor(int(a.red() * (1 - t) + b.red() * t),
                         int(a.green() * (1 - t) + b.green() * t),
                         int(a.blue() * (1 - t) + b.blue() * t))
-
-
-def _scaled(c: "QtGui.QColor", f: float) -> "QtGui.QColor":
-    return QtGui.QColor(*(int(np.clip(v * f, 0, 255)) for v in (c.red(), c.green(), c.blue())))
 
 
 def _ca_chains(mol: Molecule) -> List[List[int]]:
@@ -21795,6 +21848,10 @@ class StructureView(_QWidget):
         self._periodic = np.zeros(0, dtype=bool)
         self._d_min = np.zeros((0, 3))
         self._cache: dict = {}
+        self._sprites: dict = {}  # sphere images for drawing while moving
+        self._settle = QtCore.QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self.update)
 
     # ---- data ---------------------------------------------------------------------------
 
@@ -21812,6 +21869,9 @@ class StructureView(_QWidget):
         self.refresh_bonds(redetect)
         if reset_view:
             self.reset_view()
+            self._settle.stop()
+        else:
+            self._moved()  # the next frame of a trajectory
         self.update()
 
     def refresh_bonds(self, redetect: bool = True) -> None:
@@ -21874,15 +21934,35 @@ class StructureView(_QWidget):
 
     def rotate(self, d_yaw: float, d_pitch: float) -> None:
         self._rot = _rotation(0, d_pitch) @ _rotation(1, d_yaw) @ self._rot
+        self._moved()
         self.update()
 
     def roll(self, angle: float) -> None:
         self._rot = _rotation(2, angle) @ self._rot
+        self._moved()
         self.update()
 
     def zoom(self, factor: float) -> None:
         self._zoom = float(np.clip(self._zoom * factor, 0.2, 500.0))
+        self._moved()
         self.update()
+
+    def _moved(self) -> None:
+        """The view is in motion: a large structure is drawn the quick way until it has
+        been still for a moment."""
+        if self.mol is not None and len(self.mol.atoms) > GUI_MOVING_ATOMS:
+            self._settle.start(GUI_SETTLE_MS)
+
+    def moving(self) -> bool:
+        """True while the quick drawing is in use."""
+        return self._settle.isActive()
+
+    def grab(self, *args):
+        """An image taken of the view (PNG, GIF frames) is always the exact picture."""
+        if self._settle.isActive():
+            self._settle.stop()
+            self.update()
+        return super().grab(*args)
 
     def view_state(self) -> tuple:
         return self._rot.copy(), self._zoom, QtCore.QPointF(self._pan), self._center.copy()
@@ -22004,21 +22084,6 @@ class StructureView(_QWidget):
         bg = self._background()
         return QtGui.QColor(30, 30, 30) if bg.lightness() > 140 else QtGui.QColor(225, 228, 232)
 
-    def _fog(self, color: "QtGui.QColor", t: float) -> "QtGui.QColor":
-        """Blend far objects (t near 0) toward the background."""
-        if not self.depth_cue:
-            return color
-        return _mix(color, self._background(), 0.55 * (1.0 - t))
-
-    def _shaded(self, center, r: float, base: "QtGui.QColor"):
-        """Sphere shading from the ambient / diffuse / specular / shininess settings."""
-        lit = _scaled(base, self.ambient + self.diffuse)
-        g = QtGui.QRadialGradient(center, r, center + QtCore.QPointF(-0.35 * r, -0.4 * r))
-        g.setColorAt(0.0, _mix(lit, QtGui.QColor(255, 255, 255), self.specular * 1.3))
-        g.setColorAt(float(np.clip(0.9 / np.sqrt(self.shininess / 8.0), 0.08, 0.9)), lit)
-        g.setColorAt(1.0, _scaled(base, self.ambient * 1.08))
-        return g
-
     # ---- painting -----------------------------------------------------------------------
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -22047,7 +22112,9 @@ class StructureView(_QWidget):
             return
         pos = np.array([a.x for a in mol.atoms])
         screen, depth, persp = self._project(pos)
-        radii = np.array([self.atom_radius(a) for a in mol.atoms])
+        radii = self._cached(
+            f"radii:{self.style_name}:{self.atom_scale}:{self.bond_radius}",
+            lambda: np.array([self.atom_radius(a) for a in mol.atoms]))
         hidden = self._hidden()
         visible = np.ones(len(mol.atoms), dtype=bool)
         if hidden:
@@ -22066,10 +22133,12 @@ class StructureView(_QWidget):
         if chains:
             self._paint_ribbon(painter, chains, screen)
         else:
+            moving = self.moving()
             if self.show_bonds and self._bonds and self.style_name != "vdw":
-                self._paint_bonds(painter, pos, screen, depth, persp, zmin, span, colors,
-                                  visible)
-            self._paint_atoms(painter, mol, screen, depth, zmin, span, colors, visible)
+                (self._paint_bonds_moving if moving else self._paint_bonds)(
+                    painter, pos, screen, depth, persp, zmin, span, colors, visible)
+            (self._paint_atoms_moving if moving else self._paint_atoms)(
+                painter, mol, screen, depth, zmin, span, colors, visible)
         if self.show_polyhedra:
             self._paint_polyhedra(painter, mol)
         self._paint_marks(painter, mol, screen)
@@ -22078,23 +22147,63 @@ class StructureView(_QWidget):
         self._paint_measurements(painter, mol, screen)
         self._paint_axes(painter, mol)
 
+    # The two loops below draw every atom and every half bond, so they run tens of
+    # thousands of times per repaint on a large structure. The colour arithmetic is done
+    # for all atoms at once in NumPy and the loops only make the Qt calls. The picture
+    # must stay what the one-object-at-a-time loops in tests/test_large_structures.py
+    # paint: far atoms blended toward the background, then a three-stop sphere gradient.
+
+    def _atom_rgb(self) -> np.ndarray:
+        """Atom colours as an (N, 3) array, for whole-structure colour arithmetic."""
+        return self._cached(f"rgb:{self.color_mode}", lambda: np.array(
+            [[c.red(), c.green(), c.blue()] for c in self.atom_colors()],
+            dtype=float).reshape(-1, 3))
+
+    def _fogged_rgb(self, rgb: np.ndarray, t: np.ndarray) -> np.ndarray:
+        """Depth cue: integer RGB rows blended toward the background (t near 0 is far)."""
+        if not self.depth_cue:
+            return rgb.astype(np.int64)
+        bg = self._background()
+        back = np.array([bg.red(), bg.green(), bg.blue()], dtype=float)
+        f = 0.55 * (1.0 - np.asarray(t, dtype=float))
+        f = np.where(np.isfinite(f), np.clip(f, 0.0, 1.0), 0.0)[:, None]
+        return (rgb * (1 - f) + back * f).astype(np.int64)
+
     def _paint_atoms(self, painter, mol, screen, depth, zmin, span, colors, visible) -> None:
+        order = np.argsort(depth)  # far to near
+        order = order[visible[order]]
+        if not len(order):
+            return
+        dummy = self._cached("dummy", lambda: np.array(
+            [_is_mpmc_dummy_site(a) for a in mol.atoms], dtype=bool))
+        base = self._fogged_rgb(self._atom_rgb()[order], (depth[order] - zmin) / span)
+        # sphere shading from the ambient / diffuse / specular / shininess settings
+        lit = np.clip(base * (self.ambient + self.diffuse), 0, 255).astype(np.int64)
+        spec = self.specular * 1.3
+        spec = float(np.clip(spec, 0.0, 1.0)) if np.isfinite(spec) else 0.0
+        shine = (lit * (1 - spec) + 255 * spec).astype(np.int64).tolist()
+        rim = np.clip(base * (self.ambient * 1.08), 0, 255).astype(np.int64).tolist()
+        middle = float(np.clip(0.9 / np.sqrt(self.shininess / 8.0), 0.08, 0.9))
+        lit, base = lit.tolist(), base.tolist()
+        xs, ys = screen[order, 0].tolist(), screen[order, 1].tolist()
+        radii, is_dummy = self._radii_px[order].tolist(), dummy[order].tolist()
         outline = QtGui.QPen(QtGui.QColor(0, 0, 0, 90), 0.8)
-        for i in np.argsort(depth):  # far to near
-            if not visible[i]:
+        no_pen = QtCore.Qt.NoPen
+        color, gradient, point = QtGui.QColor, QtGui.QRadialGradient, QtCore.QPointF
+        for k in range(len(order)):
+            r, x, y = radii[k], xs[k], ys[k]
+            if is_dummy[k]:
+                painter.setPen(no_pen)
+                painter.setBrush(color(base[k][0], base[k][1], base[k][2], 150))
+                painter.drawEllipse(point(x, y), max(r, 1.5), max(r, 1.5))
                 continue
-            atom = mol.atoms[i]
-            r = float(self._radii_px[i])
-            c = QtCore.QPointF(screen[i, 0], screen[i, 1])
-            base = self._fog(colors[i], (depth[i] - zmin) / span)
-            if _is_mpmc_dummy_site(atom):
-                painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(QtGui.QColor(base.red(), base.green(), base.blue(), 150))
-                painter.drawEllipse(c, max(r, 1.5), max(r, 1.5))
-                continue
-            painter.setBrush(self._shaded(c, r, base))
-            painter.setPen(outline if r > 4 else QtCore.Qt.NoPen)
-            painter.drawEllipse(c, r, r)
+            g = gradient(x, y, r, x - 0.35 * r, y - 0.4 * r)
+            g.setColorAt(0.0, color(*shine[k]))
+            g.setColorAt(middle, color(*lit[k]))
+            g.setColorAt(1.0, color(*rim[k]))
+            painter.setBrush(g)
+            painter.setPen(outline if r > 4 else no_pen)
+            painter.drawEllipse(point(x, y), r, r)
 
     def _paint_cell(self, painter, mol) -> None:
         corners = self._project(self.cell_corners())[0]
@@ -22104,27 +22213,158 @@ class StructureView(_QWidget):
         for i, j in mol.pbc.edges():
             painter.drawLine(QtCore.QPointF(*corners[i]), QtCore.QPointF(*corners[j]))
 
+    def _half_bonds(self, pos, screen, visible) -> tuple:
+        """(atom index, screen start, screen end) of every half bond to draw, in bond
+        order: two per bond, each in its own atom's colour (rows 2k and 2k + 1)."""
+        if not self._bonds:
+            return np.zeros(0, dtype=int), np.zeros((0, 2)), np.zeros((0, 2))
+        bonds = self._cached("bond_index", lambda: np.array(self._bonds, dtype=int).reshape(-1, 2))
+        bi, bj = bonds[:, 0], bonds[:, 1]
+        atom = bonds.reshape(-1)
+        start = screen[atom]
+        stop = np.repeat((screen[bi] + screen[bj]) / 2, 2, axis=0)
+        periodic = np.asarray(self._periodic, dtype=bool)
+        if periodic.any():  # stubs toward each atom's nearest image
+            half = np.asarray(self._d_min)[periodic] / 2
+            rows = np.flatnonzero(periodic)
+            stop[2 * rows] = self._project(pos[bi[periodic]] + half)[0]
+            stop[2 * rows + 1] = self._project(pos[bj[periodic]] - half)[0]
+        keep = np.repeat(visible[bi] & visible[bj], 2)
+        return atom[keep], start[keep], stop[keep]
+
     def _paint_bonds(self, painter, pos, screen, depth, persp, zmin, span, colors,
                      visible) -> None:
-        segments = []  # (depth, p, q, atom index, perspective)
-        for k, (i, j) in enumerate(self._bonds):
-            if not (visible[i] and visible[j]):
+        atom, start, stop = self._half_bonds(pos, screen, visible)
+        if not len(atom):
+            return
+        z = depth[atom]
+        order = np.argsort(z, kind="stable")  # far to near
+        atom, start, stop, z = atom[order], start[order], stop[order], z[order]
+        rgb = self._fogged_rgb(self._atom_rgb()[atom], (z - zmin) / span).tolist()
+        widths = np.maximum(1.5, 2 * self.bond_radius * self._zoom * persp[atom]).tolist()
+        x1, y1 = start[:, 0].tolist(), start[:, 1].tolist()
+        x2, y2 = stop[:, 0].tolist(), stop[:, 1].tolist()
+        pens: dict = {}  # few distinct colour and width pairs: one pen each
+        solid, round_cap = QtCore.Qt.SolidLine, QtCore.Qt.RoundCap
+        line = QtCore.QLineF
+        for k in range(len(atom)):
+            key = (rgb[k][0], rgb[k][1], rgb[k][2], widths[k])
+            pen = pens.get(key)
+            if pen is None:
+                pen = pens[key] = QtGui.QPen(QtGui.QColor(*key[:3]).darker(115), key[3],
+                                             solid, round_cap)
+            painter.setPen(pen)
+            painter.drawLine(line(x1[k], y1[k], x2[k], y2[k]))
+
+    # ---- quick drawing, used while a large structure is moving ----------------------------
+    #
+    # The exact loops above cost one gradient and several Qt calls per atom and a wide
+    # antialiased line per half bond: 0.1 to 0.2 s for 12,000 atoms, too slow to turn the
+    # structure by hand. While it moves, depth is reduced to _FOG_STEPS shades, so that
+    # (a) every sphere is a small image drawn once per colour, shade and size and then
+    # copied, and (b) bonds of one colour and shade go to Qt in a single call, as plain
+    # lines. The exact picture replaces this one as soon as the structure is still.
+
+    def _depth_steps(self, depth: np.ndarray, zmin: float, span: float) -> np.ndarray:
+        t = np.clip((depth - zmin) / span, 0.0, 1.0)
+        return np.minimum((np.nan_to_num(t) * _FOG_STEPS).astype(int), _FOG_STEPS - 1)
+
+    def _sphere_look(self) -> tuple:
+        """Everything besides colour, shade and size that a sphere image depends on."""
+        return (self.depth_cue, self.ambient, self.diffuse, self.specular, self.shininess,
+                self._background().rgb(), self.devicePixelRatioF())
+
+    def _sphere_image(self, key: tuple) -> "QtGui.QPixmap":
+        """A shaded sphere for key = (colour, depth shade, diameter in pixels, look), drawn
+        as _paint_atoms draws one and kept for reuse."""
+        rgb, step, diameter, look = key
+        ratio = look[-1]
+        if len(self._sprites) > 6000:
+            self._sprites.clear()
+        r = diameter / 2.0
+        size = int(np.ceil(2 * r)) + 2
+        image = QtGui.QPixmap(int(np.ceil(size * ratio)), int(np.ceil(size * ratio)))
+        image.setDevicePixelRatio(ratio)
+        image.fill(QtCore.Qt.transparent)
+        base = self._fogged_rgb(np.array([rgb], dtype=float),
+                                np.array([(step + 0.5) / _FOG_STEPS]))[0]
+        lit = np.clip(base * (self.ambient + self.diffuse), 0, 255).astype(np.int64)
+        spec = self.specular * 1.3
+        spec = float(np.clip(spec, 0.0, 1.0)) if np.isfinite(spec) else 0.0
+        c = size / 2.0
+        g = QtGui.QRadialGradient(c, c, r, c - 0.35 * r, c - 0.4 * r)
+        g.setColorAt(0.0, QtGui.QColor(*(lit * (1 - spec) + 255 * spec).astype(np.int64).tolist()))
+        g.setColorAt(float(np.clip(0.9 / np.sqrt(self.shininess / 8.0), 0.08, 0.9)),
+                     QtGui.QColor(*lit.tolist()))
+        g.setColorAt(1.0, QtGui.QColor(
+            *np.clip(base * (self.ambient * 1.08), 0, 255).astype(np.int64).tolist()))
+        painter = QtGui.QPainter(image)
+        try:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setBrush(g)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 90), 0.8) if r > 4
+                           else QtCore.Qt.NoPen)
+            painter.drawEllipse(QtCore.QPointF(c, c), r, r)
+        finally:
+            painter.end()
+        self._sprites[key] = image
+        return image
+
+    def _paint_atoms_moving(self, painter, mol, screen, depth, zmin, span, colors,
+                            visible) -> None:
+        order = np.argsort(depth)  # far to near
+        order = order[visible[order]]
+        if not len(order):
+            return
+        dummy = self._cached("dummy", lambda: np.array(
+            [_is_mpmc_dummy_site(a) for a in mol.atoms], dtype=bool))
+        rgb = self._cached(f"rgb tuples:{self.color_mode}", lambda: [
+            (c.red(), c.green(), c.blue()) for c in self.atom_colors()])
+        steps = self._depth_steps(depth[order], zmin, span).tolist()
+        diameters = np.maximum(np.rint(2 * self._radii_px[order]), 2).astype(int)
+        left = (screen[order, 0] - diameters / 2.0 - 1).tolist()
+        top = (screen[order, 1] - diameters / 2.0 - 1).tolist()
+        diameters, index, is_dummy = diameters.tolist(), order.tolist(), dummy[order].tolist()
+        point, draw = QtCore.QPointF, painter.drawPixmap
+        look, images = self._sphere_look(), self._sprites
+        for k in range(len(index)):
+            if is_dummy[k]:
+                r = max(diameters[k] / 2.0, 1.5)
+                c = rgb[index[k]]
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(c[0], c[1], c[2], 150))
+                painter.drawEllipse(point(left[k] + diameters[k] / 2.0 + 1,
+                                          top[k] + diameters[k] / 2.0 + 1), r, r)
                 continue
-            if self._periodic[k]:  # stubs toward each atom's nearest image
-                half = self._d_min[k] / 2
-                ends = self._project(np.array([pos[i] + half, pos[j] - half]))[0]
-                segments.append((depth[i], screen[i], ends[0], i))
-                segments.append((depth[j], screen[j], ends[1], j))
-            else:
-                mid = (screen[i] + screen[j]) / 2
-                segments.append((depth[i], screen[i], mid, i))
-                segments.append((depth[j], screen[j], mid, j))
-        segments.sort(key=lambda s: s[0])
-        for z, p, q, idx in segments:
-            width = max(1.5, 2 * self.bond_radius * self._zoom * float(persp[idx]))
-            color = self._fog(colors[idx], (z - zmin) / span).darker(115)
-            painter.setPen(QtGui.QPen(color, width, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
-            painter.drawLine(QtCore.QPointF(*p), QtCore.QPointF(*q))
+            key = (rgb[index[k]], steps[k], diameters[k], look)
+            draw(point(left[k], top[k]), images.get(key) or self._sphere_image(key))
+
+    def _paint_bonds_moving(self, painter, pos, screen, depth, persp, zmin, span, colors,
+                            visible) -> None:
+        atom, start, stop = self._half_bonds(pos, screen, visible)
+        if not len(atom):
+            return
+        palette, which = self._cached(f"palette:{self.color_mode}", lambda: np.unique(
+            self._atom_rgb(), axis=0, return_inverse=True))
+        which = np.asarray(which).reshape(-1)
+        group = self._depth_steps(depth[atom], zmin, span) * len(palette) + which[atom]
+        order = np.argsort(group, kind="stable")  # far shades first, one colour at a time
+        group, atom = group[order], atom[order]
+        line = QtCore.QLineF
+        lines = [line(a, b, c, d)
+                 for a, b, c, d in np.column_stack([start[order], stop[order]]).tolist()]
+        widths = np.maximum(1.5, 2 * self.bond_radius * self._zoom * persp[atom])
+        edges = [0] + (np.flatnonzero(np.diff(group)) + 1).tolist() + [len(group)]
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            step, colour = divmod(int(group[lo]), len(palette))
+            rgb = self._fogged_rgb(palette[colour:colour + 1],
+                                   np.array([(step + 0.5) / _FOG_STEPS]))[0].tolist()
+            painter.setPen(QtGui.QPen(QtGui.QColor(*rgb).darker(115),
+                                      float(widths[lo:hi].mean()), QtCore.Qt.SolidLine,
+                                      QtCore.Qt.FlatCap))
+            painter.drawLines(lines[lo:hi])
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
     def _paint_ribbon(self, painter, chains, screen) -> None:
         palette = [(50, 130, 255), (255, 100, 80), (80, 220, 100), (255, 200, 50),
@@ -22308,6 +22548,7 @@ class StructureView(_QWidget):
                 self.rotate(dx * 0.01, dy * 0.01)
             else:
                 self._pan += QtCore.QPointF(dx, dy)
+                self._moved()
                 self.update()
             self._drag_pos = p
         elif self.on_hover is not None:
